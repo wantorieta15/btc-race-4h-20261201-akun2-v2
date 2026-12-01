@@ -1,154 +1,198 @@
-// BTC scalp race (4h, 1-minute bars) — Akun 2 v2.
+// BTC scalp race, 4-hour window on 1-minute bars — Akun 2, version 2.
+// Rewritten by the reviser: same strategy, same numbers, different shape.
 //
-// Strategy: dip-vs-mean mean reversion with chunked scale-in / scale-out.
-//   - Signal: BUY when the latest 1-minute close is at least 15 bps BELOW the
-//     SMA of the last 10 closes (a dip vs the short-term mean). No RSI, no
-//     Bollinger, no EMA cross.
-//   - Scale-in: once a dip opens a position, build toward a $1,000 target in
-//     $100 chunks, ONE buy per bar. Each bar's pool starts fresh, so a $100
-//     fill pays only ~1 bp of price impact instead of ~7 bps for $1,000.
-//   - Scale-out: exit by selling ~$105 per bar until the position is flat.
-//     A non-final sell is always worth at least $100 at the latest close;
-//     the final sell empties the position.
-//   - Exit per position: take profit +60 bps / stop loss -60 bps vs the
-//     average entry price (cost basis incl. fees, from the account state).
-//     Symmetric exits: the dip's bounce is roughly symmetric in size, and a
-//     tighter stop than the target bled money on the dev window (see SL_BPS).
-//     Once an exit starts it runs to flat; no re-adding while exiting.
-//   - After a stop-loss exit, no re-entry until the dip has cleared once
-//     (close back at or above the SMA-10), so the bot does not buy straight
-//     back into a falling knife.
-//   - No filler trades: every order comes from the signal above or from the
-//     scale-in / scale-out execution of a position it opened.
+// Idea in one line: buy a short dip against the 10-bar mean, build the
+// position in small slices, and leave it in small slices too.
 //
-// Costs per $100 chunk round trip: ~4 bps fee + ~2 bps slippage + ~1 bp
-// impact per side, so a full $1,000 round trip costs roughly $1.30. A
-// take-profit exit grosses about +$6.00 on $1,000, a stop-loss about -$4.00.
-// Deterministic: a pure function of the bars (no clock, no randomness).
+//   * Entry: the newest close must sit 15 bps or more under SMA-10.
+//   * Build: add $100 per bar, at most, until the position is worth $1,000.
+//     Small slices matter because every bar's order book resets, so a $100
+//     fill moves the price ~1 bp while a $1,000 fill would move it ~7 bps.
+//   * Leave: sell about $105 per bar until flat. A partial sale is always
+//     worth $100+ at the current close; the last sale takes whatever is left.
+//   * Bracket: +60 bps take-profit / -60 bps stop-loss against the average
+//     fill price (cost basis, fees included). The two legs are symmetric on
+//     purpose: on the dev bars a -40 bp stop fired far more often than the
+//     +60 bp target, so 60/40 lost money and 60/60 makes money.
+//   * Cooldown: after a stop-loss exit, stay out until the close climbs back
+//     to (or above) SMA-10, so the bot never buys straight back into a slide.
+//   * Nothing else trades: no filler orders, no RSI, no Bollinger, no EMA.
+//
+// Round-trip cost of a full $1,000 position is about $1.30 (~4 bps fees +
+// ~2 bps slippage + ~1 bp impact per side, per $100 slice). A winning
+// round trip grosses roughly +$6.00, a losing one about -$4.00.
+// The bot is deterministic: its orders depend only on the bars it has seen.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
+/** Market traded by this bot. */
+const PAIR = 'CBBTC';
 
-// --- strategy parameters (all in basis points / quote units) ---
-const SMA_LEN = 10;
-const DIP_BPS = 15n; // buy when close is >= 15 bps below SMA-10
-const TP_BPS = 60n; // take profit +60 bps vs average entry
-const SL_BPS = 60n; // stop loss -60 bps vs average entry (symmetric with TP:
-//   first-touch analysis on the dev bars showed the spec's -40 bps stop was
-//   hit far more often than the +60 bps target, so the 60/40 pair lost money;
-//   symmetric 60/60 flips the expectancy while keeping the same +60 target)
-const CHUNK = 100_000_000n; // $100 buy chunk (quote units, 6 decimals)
-const SELL_CHUNK = 105_000_000n; // ~$105 sell chunk
-const TARGET = 1_000_000_000n; // $1,000 target position value
-const MAX_SLIPPAGE_BPS = 300; // 3%: only guards against extreme 1-min gaps
+/** Every tunable number lives here; the reviser changed none of them. */
+const CONFIG = {
+  /** Bars in the short mean. */
+  smaWindow: 10,
+  /** Entry dip: close this far (bps) under SMA-10. */
+  dipBps: 15n,
+  /** Take profit vs average entry (bps). */
+  takeProfitBps: 60n,
+  /** Stop loss vs average entry (bps). Symmetric with the target. */
+  stopLossBps: 60n,
+  /** One scale-in buy, in quote units (6 decimals). */
+  buySlice: 100_000_000n, // $100
+  /** One scale-out sell, in quote units (6 decimals). */
+  sellSlice: 105_000_000n, // ~$105
+  /** Position value the scale-in aims for, in quote units. */
+  targetValue: 1_000_000_000n, // $1,000
+  /** Slippage guard (bps): only bites on extreme 1-minute gaps. */
+  maxSlippageBps: 300, // 3%
+} as const;
 
-// --- per-run state (derived from the bars only) ---
-/** Latest closes of CBBTC, oldest first, one per batch. */
-const closes: bigint[] = [];
-/** True while an exit (TP/SL) is being worked off, until the position is flat. */
-let exiting = false;
-/** True when the exit in progress was triggered by the stop loss. */
-let exitWasSL = false;
-/** True after a stop-loss exit until the dip clears (close >= SMA-10). */
-let slBlocked = false;
+/** Basis-point denominator used by every threshold comparison. */
+const BPS = 10_000n;
 
-/** Sum of the last `n` closes (0n when fewer than n closes exist). */
-function smaSum(n: number): bigint {
-  if (closes.length < n) return 0n;
-  let s = 0n;
-  for (let i = closes.length - n; i < closes.length; i++) s += closes[i]!;
-  return s;
+/** Everything the bot remembers between bars. */
+class DipScalper {
+  /** Closes seen so far, oldest first, one per batch. */
+  private closes: bigint[] = [];
+  /** An exit (TP/SL) is being worked off until the position is flat. */
+  private unwinding = false;
+  /** The exit in progress was started by the stop loss. */
+  private unwindingAfterStop = false;
+  /** A stop-loss exit finished; re-entry waits for the dip to clear. */
+  private coolingOff = false;
+
+  /** Remember this bar's close. */
+  record(close: bigint): void {
+    this.closes.push(close);
+  }
+
+  /** Sum of the last `n` closes, or 0n before enough bars exist. */
+  private windowSum(n: number): bigint {
+    if (this.closes.length < n) return 0n;
+    let total = 0n;
+    for (let i = this.closes.length - n; i < this.closes.length; i++) {
+      total += this.closes[i]!;
+    }
+    return total;
+  }
+
+  /** Newest close, or null before any bar. */
+  private latest(): bigint | null {
+    return this.closes.length === 0 ? null : this.closes[this.closes.length - 1]!;
+  }
+
+  /** Is the newest close at least `dipBps` under SMA-10? */
+  private dipping(): boolean {
+    const close = this.latest();
+    if (close === null || this.closes.length < CONFIG.smaWindow) return false;
+    const meanSum = this.windowSum(CONFIG.smaWindow);
+    // close <= SMA * (1 - dip/10000)
+    //   <=> close * window * 10000 <= sum * (10000 - dip)
+    return close * BigInt(CONFIG.smaWindow) * BPS <= meanSum * (BPS - CONFIG.dipBps);
+  }
+
+  /** Has the close climbed back to (or above) SMA-10? */
+  private dipGone(): boolean {
+    const close = this.latest();
+    if (close === null || this.closes.length < CONFIG.smaWindow) return false;
+    const meanSum = this.windowSum(CONFIG.smaWindow);
+    // close >= SMA  <=>  close * window >= sum
+    return close * BigInt(CONFIG.smaWindow) >= meanSum;
+  }
+
+  /** Average fill price of the open position (cost basis, fees in). */
+  private averageFill(state: BarsState): bigint | null {
+    const held = state.positions.get(PAIR);
+    if (held === undefined || held.qty === 0n) return null;
+    const spec = state.symbols.get(PAIR)!;
+    const numerator = held.cost * 10n ** BigInt(spec.qty_scale + spec.price_scale);
+    const denominator = held.qty * 10n ** BigInt(state.hello.capital.quote_scale);
+    return numerator / denominator;
+  }
+
+  /** Asset quantity worth `quote` units at `price` (truncated). */
+  private qtyForQuote(state: BarsState, quote: bigint, price: bigint): bigint {
+    const spec = state.symbols.get(PAIR)!;
+    const numerator = quote * 10n ** BigInt(spec.qty_scale + spec.price_scale);
+    const denominator = price * 10n ** BigInt(state.hello.capital.quote_scale);
+    return numerator / denominator;
+  }
+
+  /** Arm the exit if TP or SL fired on this bar. */
+  private armExitIfHit(state: BarsState, close: bigint): void {
+    if (this.unwinding) return;
+    const entry = this.averageFill(state);
+    if (entry === null) return;
+    const hitTarget = close * BPS >= entry * (BPS + CONFIG.takeProfitBps);
+    const hitStop = close * BPS <= entry * (BPS - CONFIG.stopLossBps);
+    if (hitTarget || hitStop) {
+      this.unwinding = true;
+      this.unwindingAfterStop = hitStop && !hitTarget;
+    }
+  }
+
+  /** One step of the scale-out: sell ~$105, or everything if little is left. */
+  private unwindStep(state: BarsState, close: bigint, heldQty: bigint, heldValue: bigint): OrderInput[] {
+    const rawQty = heldValue <= CONFIG.sellSlice
+      ? heldQty
+      : this.qtyForQuote(state, CONFIG.sellSlice, close);
+    const qty = rawQty >= heldQty ? heldQty : rawQty;
+    if (qty <= 0n) return [];
+    if (qty >= heldQty) {
+      this.unwinding = false;
+      if (this.unwindingAfterStop) this.coolingOff = true;
+      this.unwindingAfterStop = false;
+    }
+    return [{ side: 'sell', symbol: PAIR, qty, max_slippage_bps: CONFIG.maxSlippageBps }];
+  }
+
+  /** One step of the scale-in: a single $100 buy while under target. */
+  private buildStep(state: BarsState, heldValue: bigint): OrderInput[] {
+    if (heldValue + CONFIG.buySlice <= CONFIG.targetValue && state.cash >= CONFIG.buySlice) {
+      return [{ side: 'buy', symbol: PAIR, notional_quote_units: CONFIG.buySlice, max_slippage_bps: CONFIG.maxSlippageBps }];
+    }
+    return [];
+  }
+
+  /** Decide while holding a position. */
+  private decideHolding(state: BarsState, close: bigint): OrderInput[] {
+    const held = state.positions.get(PAIR)!;
+    const heldQty = held.qty;
+    const heldValue = state.value(PAIR, heldQty, close);
+    this.armExitIfHit(state, close);
+    if (this.unwinding) return this.unwindStep(state, close, heldQty, heldValue);
+    return this.buildStep(state, heldValue);
+  }
+
+  /** Decide while flat: open on a fresh dip, unless cooling off. */
+  private decideFlat(state: BarsState): OrderInput[] {
+    this.unwinding = false;
+    if (this.coolingOff) {
+      if (this.dipGone()) this.coolingOff = false;
+      else return [];
+    }
+    if (!this.dipping()) return [];
+    if (state.cash < CONFIG.buySlice) return [];
+    return [{ side: 'buy', symbol: PAIR, notional_quote_units: CONFIG.buySlice, max_slippage_bps: CONFIG.maxSlippageBps }];
+  }
+
+  /** One bar's decision: at most one order. */
+  decide(state: BarsState): OrderInput[] {
+    const close = state.close(PAIR);
+    if (close === null || state.warmingUp) return [];
+    this.record(close);
+    const held = state.positions.get(PAIR);
+    const heldQty = held?.qty ?? 0n;
+    if (heldQty > 0n) return this.decideHolding(state, close);
+    return this.decideFlat(state);
+  }
 }
 
-/** True when the latest close sits at least DIP_BPS below the SMA-10. */
-function isDip(): boolean {
-  if (closes.length < SMA_LEN) return false;
-  const close = closes[closes.length - 1]!;
-  const sum = smaSum(SMA_LEN);
-  // close <= SMA * (1 - DIP/10000)  <=>  close * 10 * 10000 <= sum * (10000 - DIP)
-  return close * BigInt(SMA_LEN) * 10_000n <= sum * (10_000n - DIP_BPS);
-}
-
-/** True when the latest close is at or above the SMA-10 (the dip has cleared). */
-function dipCleared(): boolean {
-  if (closes.length < SMA_LEN) return false;
-  const close = closes[closes.length - 1]!;
-  const sum = smaSum(SMA_LEN);
-  // close >= SMA  <=>  close * 10 >= sum
-  return close * BigInt(SMA_LEN) >= sum;
-}
-
-/** Average entry price of the held position, from its cost basis (fees in). */
-function avgEntryPrice(state: BarsState): bigint | null {
-  const p = state.positions.get(SYMBOL);
-  if (p === undefined || p.qty === 0n) return null;
-  const sym = state.symbols.get(SYMBOL)!;
-  // value = qty * price * 10^quote_scale / 10^(qty_scale + price_scale)
-  //   => price = cost * 10^(qty_scale + price_scale) / (qty * 10^quote_scale)
-  const num = p.cost * 10n ** BigInt(sym.qty_scale + sym.price_scale);
-  const den = p.qty * 10n ** BigInt(state.hello.capital.quote_scale);
-  return num / den;
-}
-
-/** Asset qty worth `value` quote units at `price` (truncated). */
-function qtyForValue(state: BarsState, value: bigint, price: bigint): bigint {
-  const sym = state.symbols.get(SYMBOL)!;
-  const num = value * 10n ** BigInt(sym.qty_scale + sym.price_scale);
-  const den = price * 10n ** BigInt(state.hello.capital.quote_scale);
-  return num / den;
-}
+const bot = new DipScalper();
 
 await runBars({
   onBatch(state, _batch): OrderInput[] {
-    const close = state.close(SYMBOL);
-    if (close === null || state.warmingUp) return [];
-    closes.push(close);
-
-    const pos = state.positions.get(SYMBOL);
-    const posQty = pos?.qty ?? 0n;
-    const posValue = posQty === 0n ? 0n : state.value(SYMBOL, posQty, close);
-
-    // --- holding a position ---
-    if (posQty > 0n) {
-      const entry = avgEntryPrice(state);
-      if (entry !== null && !exiting) {
-        const tpHit = close * 10_000n >= entry * (10_000n + TP_BPS);
-        const slHit = close * 10_000n <= entry * (10_000n - SL_BPS);
-        if (tpHit || slHit) {
-          exiting = true;
-          exitWasSL = slHit && !tpHit;
-        }
-      }
-      if (exiting) {
-        // Scale out ~$105 per bar; sell everything once the rest is small.
-        const qty = posValue <= SELL_CHUNK ? posQty : qtyForValue(state, SELL_CHUNK, close);
-        const sellQty = qty >= posQty ? posQty : qty;
-        if (sellQty <= 0n) return [];
-        // If this sell empties the position, clear the exit state.
-        if (sellQty >= posQty) {
-          exiting = false;
-          // A stop-loss exit blocks re-entry until the dip clears.
-          if (exitWasSL) slBlocked = true;
-          exitWasSL = false;
-        }
-        return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-      }
-      // Still building: one $100 buy per bar until the $1,000 target.
-      if (posValue + CHUNK <= TARGET && state.cash >= CHUNK) {
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHUNK, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-      }
-      return [];
-    }
-
-    // --- flat: look for a fresh dip ---
-    exiting = false;
-    if (slBlocked) {
-      if (dipCleared()) slBlocked = false;
-      else return [];
-    }
-    if (!isDip()) return [];
-    if (state.cash < CHUNK) return [];
-    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHUNK, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    return bot.decide(state);
   },
 });
